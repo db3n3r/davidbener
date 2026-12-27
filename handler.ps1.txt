@@ -1,0 +1,45 @@
+param([string]$Target)
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class HScan {
+  [StructLayout(LayoutKind.Sequential)]
+  struct ENTRY { public IntPtr Object; public IntPtr Pid; public IntPtr Handle; public uint Access; public ushort Bt; public ushort Ti; public uint Attr; public uint Res; }
+  [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int c, IntPtr b, int l, out int r);
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint a, bool i, int pid);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32.dll")] static extern bool DuplicateHandle(IntPtr sp, IntPtr sh, IntPtr tp, out IntPtr th, uint a, bool i, uint o);
+  [DllImport("kernel32.dll")] static extern uint GetFileType(IntPtr h);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern uint GetFinalPathNameByHandle(IntPtr h, StringBuilder s, uint n, uint f);
+  public static List<string> Scan(string target) {
+    var res = new List<string>();
+    int len = 1 << 20, r; IntPtr buf;
+    while (true) { buf = Marshal.AllocHGlobal(len); int st = NtQuerySystemInformation(64, buf, len, out r); if (st == unchecked((int)0xC0000004)) { Marshal.FreeHGlobal(buf); len *= 2; continue; } if (st != 0) throw new Exception("NTSTATUS " + st); break; }
+    long count = Marshal.ReadIntPtr(buf).ToInt64();
+    int sz = Marshal.SizeOf(typeof(ENTRY)); IntPtr p = buf + IntPtr.Size * 2;
+    var procs = new Dictionary<long, IntPtr>(); int self = System.Diagnostics.Process.GetCurrentProcess().Id;
+    for (long i = 0; i < count; i++) {
+      var e = (ENTRY)Marshal.PtrToStructure(p + (int)(i * sz), typeof(ENTRY));
+      long pid = e.Pid.ToInt64(); if (pid == self) continue;
+      IntPtr ph; if (!procs.TryGetValue(pid, out ph)) { ph = OpenProcess(0x40, false, (int)pid); procs[pid] = ph; }
+      if (ph == IntPtr.Zero) continue;
+      IntPtr d; if (!DuplicateHandle(ph, e.Handle, GetCurrentProcess(), out d, 0, false, 2)) continue;
+      try {
+        if (GetFileType(d) != 1) continue;
+        var sb = new StringBuilder(1024);
+        if (GetFinalPathNameByHandle(d, sb, 1024, 0) > 0 && sb.ToString().IndexOf(target, StringComparison.OrdinalIgnoreCase) >= 0)
+          res.Add(pid + "|" + sb.ToString());
+      } finally { CloseHandle(d); }
+    }
+    foreach (var h in procs.Values) if (h != IntPtr.Zero) CloseHandle(h);
+    Marshal.FreeHGlobal(buf);
+    return res;
+  }
+}
+"@
+$hits = [HScan]::Scan($Target)
+if (-not $hits) { "Nenhum processo do seu usuario segura a pasta (pode ser servico/SYSTEM)." }
+foreach ($h in ($hits | Sort-Object -Unique)) { $pid_, $path = $h -split '\|', 2; $pr = Get-Process -Id $pid_ -ErrorAction SilentlyContinue; "{0}  {1}  {2}  -> {3}" -f $pid_, $pr.ProcessName, $pr.MainWindowTitle, $path }
